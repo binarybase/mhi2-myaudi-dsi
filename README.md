@@ -29,13 +29,24 @@ on one real car (2026-11-19). Other trains may use other UUIDs or method ids.
 - **QNX 6.5 ARMv7 compiler.** `build.sh` uses the Docker image `qnx65-armv7-toolchain:8.5`
   (GCC 8.5, <https://github.com/luka-dev/qnx65-armv7-toolchain>). Use `QNX_IMAGE=...` for
   another image. `./build.sh host` builds Mac/Linux binaries for tests.
-- **The DSI schema** (`dsi_schema.json` + `dsi_schema_k3663.json`): the struct layouts and
-  method ids recovered from the firmware by the K3663 emulator project. **Not included here.**
-  Put the two files into `schema/` or set `DSI_SCHEMA_DIR=/path/to/them`.
+- **The DSI schema**: the struct layouts and method ids recovered from the firmware. Not
+  included here. Take `dsi_schema.json` from the MLB Evo emulator
+  ([mlb-evo/qemu, `tools/mhi2/`](https://github.com/mlb-evo/qemu/tree/main/tools/mhi2)) and put it
+  into `schema/`, or set `DSI_SCHEMA_DIR=/path/to/it`.
   - Needed for decoding (`decode_dsi.py`, the reports, the decode step of `car_test.sh`) and to
     build `myaudi_dsid`.
   - `dsi_listen` itself needs nothing: without the schema, `build.sh` builds only it, and you
     get raw hex logs.
+  - **K3663 overlay (optional):** a `dsi_schema_k3663.json` next to it is loaded as well. It holds
+    the K3663 differences:
+    - the `DSICarKombi` method ids;
+    - 10 structs whose layout differs, among them `ParkingSystemViewOptions`;
+    - 68 structs the shared schema lacks.
+  - We recovered our overlay with the emulator's `tools/mhi2/recover_dsi_schema.py` from the CFR
+    output of the K3663 `lsd.jxe` (converted with jxe2jar).
+  - How much the overlay matters: with the public schema alone, 690 of 716 updates of a K3663
+    car sweep decoded the same. The 26 that differ are mostly view options and service-interval
+    details. `myaudi_dsid` loses only the daily average mileage.
 
 ## Quick start
 
@@ -122,3 +133,22 @@ The 11 services with their UUIDs and "subscribe all" method ids are the `SW` tab
   `ps`; use `pidin` for processes.
 - **Logs in `out/` contain the car's VIN** (and positions, for `gps`). Don't share them as they
   are.
+
+## Credits
+
+This builds on other people's open work. Thank you:
+
+- [luka-dev/qnx65-armv7-toolchain](https://github.com/luka-dev/qnx65-armv7-toolchain): the
+  Docker QNX 6.5 ARMv7 cross-toolchain (GCC 8.5) that `build.sh` uses. No QNX SDP VM needed.
+- [luka-dev/jxe2jar](https://github.com/luka-dev/jxe2jar): converts the firmware's IBM J9 JXE
+  (`lsd.jxe`) back into a JAR. The DSI interfaces, UUIDs, method ids and serializers this code
+  relies on came from there.
+- [mlb-evo/qemu](https://github.com/mlb-evo/qemu) (MLB Evo emulator): the MHI2 emulator. The
+  stock agents' wire protocol was first observed there, everything was tested against it before
+  it ran on a car, and its `tools/mhi2` provides the DSI schema and `recover_dsi_schema.py`.
+- [Vineflower](https://github.com/Vineflower/vineflower): the Java decompiler we used to read
+  the converted HMI sources.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
