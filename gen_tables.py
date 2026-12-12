@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+"""Generate build/dsi_tables.h for myaudi_dsid from the K3663 emulator's DSI schema.
+
+The schema (struct layouts + reply method ids) was recovered from the firmware by the
+emulator project; this script reads it at build time and the generated header stays in
+build/ (git-ignored), so no firmware-derived tables are committed.
+
+    gen_tables.py [--schema-dir DIR] > build/dsi_tables.h
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+
+# service -> (request uuid, reply uuid, setNotification(int[]) method id, [reply names])
+WANT = {
+    'DSICarVehicleStates': ('529dbcfc-8a30-59cd-9267-87ca78828718', '01233b5d-75cd-5163-928f-f10a23ccd2e7', 5, [
+        'updateVINData', 'updateOilLevelData', 'updateDynamicVehicleInfoHighFrequent',
+        'updateDynamicVehicleInfoMidFrequent', 'updateDynamicVehicleInfoMidFrequentViewOptions',
+        'updateDynamicVehicleInfoHighFrequentViewOptions']),
+    'DSICarComfort': ('549029d4-de8f-5cec-a6b0-782619f5452c', '2e8af354-835e-5d86-ab41-fa96126e848b', 42, [
+        'updateDoorLockingLockStatus', 'updateDoorLockingWindowStatus', 'updateDoorLockingViewOptions']),
+    'DSICarKombi': ('2134aec9-b386-5e87-ba1a-0c71e46a44b4', '410c0a95-ec80-5576-a934-6bb9b4f8e057', 34, [
+        'updateBCTotalDistance', 'updateBCCurrentRange1', 'updateBCLongTermAverageConsumption1',
+        'updateBCShortTermGeneral', 'updateSIAServiceData', 'updateBCTankLevel1',
+        'updateBCOilTemperatureValue', 'updateBCCoolantTemperature', 'updateBCOutsideTemperature',
+        'updateSIAOilInspection', 'updateSIADailyAverageMileage']),
+    'DSICarAirCondition': ('5bd0c4d1-7601-59a2-a47a-293eb5eb76b8', 'c791e146-d96d-50ac-96cd-5519a0a20ef4', None, [
+        'updateAirconTempZone1', 'updateAirconTempZone2', 'updateAirconTempZone3', 'updateAirconTempZone4',
+        'updateAirconAirVolumeZone1', 'updateAirconAirVolumeZone2', 'updateAirconAirVolumeZone3',
+        'updateAirconAirVolumeZone4', 'updateAirconAirDistributionZone1', 'updateAirconHeater',
+        'updateAirconAirCirculationAuto']),
+    # Auxiliary heater (Standheizung). The stock HMI (AuxHeaterCoolerProcessor) subscribes 15, 14, 3
+    # at clamp 15 and the rest when its menu opens; we subscribe all of these at once.
+    'DSICarAuxHeaterCooler': ('b8841165-76a0-5918-9127-09550decc09b', '2c84d2cf-fe11-563b-afb2-bf49ce13acf7', None, [
+        'updateAuxHeaterCoolerViewOptions', 'updateAuxHeaterCoolerState', 'updateAuxHeaterCoolerOnOff',
+        'updateAuxHeaterCoolerRemainingTime', 'updateAuxHeaterCoolerRunningTime', 'updateAuxHeaterCoolerMode',
+        'updateAuxHeaterCoolerActiveTimer', 'updateAuxHeaterCoolerErrorReason',
+        'updateAuxHeaterCoolerCurrentHeaterState', 'updateAuxHeaterCoolerTimer1', 'updateAuxHeaterCoolerTimer2',
+        'updateAuxHeaterCoolerTimer3']),
+    # New services go at the end: the aux heater must stay service 4 (setter macros, command port).
+    'DSICarDrivingCharacteristics': ('010d0ce4-24cd-5a82-a7ce-9fcd09b9535a', 'd04dc275-b36e-5ae6-935e-37ff4b68bfa3', None, [
+        'updateCharismaActiveProfile', 'updateSuspensionControlCurrentLevel', 'updateSuspensionControlLiftMode',
+        'updateSuspensionControlTrailerMode']),
+    'DSIGeneralVehicleStates': ('b42dbadf-a9fa-5690-a989-ecb909b18555', 'be2f0709-0d19-5602-8c96-36664db9baa5', None, [
+        'updateReverseGear', 'updateVehicleStandstill', 'updateTankInfo', 'updateParkingBrake']),
+}
+# setters myaudi_dsid may call (only with the control flag file present): name -> #define
+SETTERS = {'DSICarAuxHeaterCooler': {'setAuxHeaterCoolerOnOff': 'M_AUX_ONOFF',
+                                     'setAuxHeaterCoolerRunningTime': 'M_AUX_RUNNINGTIME',
+                                     'setAuxHeaterCoolerMode': 'M_AUX_MODE',
+                                     'setAuxHeaterCoolerActiveTimer': 'M_AUX_ACTIVETIMER',
+                                     'setAuxHeaterCoolerTimer1': 'M_AUX_TIMER1',
+                                     'setAuxHeaterCoolerTimer2': 'M_AUX_TIMER2',
+                                     'setAuxHeaterCoolerTimer3': 'M_AUX_TIMER3'}}
+PRIM = {'Int8', 'UInt8', 'Int16', 'UInt16', 'Int32', 'UInt32', 'Int64', 'UInt64', 'Float', 'Double',
+        'Bool', 'Enum'}
+
+
+def load(d):
+    s = json.loads((d / 'dsi_schema.json').read_text())
+    k = d / 'dsi_schema_k3663.json'
+    if k.is_file():
+        o = json.loads(k.read_text())
+        s['services'].update(o['services'])
+        s['structs'].update(o['structs'])
+    return s
+
+
+def base(t):
+    t = t[8:] if t.startswith('Optional') else t
+    return t[:-8] if t.endswith('VarArray') else t
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--schema-dir', type=Path,
+                    default=Path(os.environ.get('DSI_SCHEMA_DIR') or Path(__file__).resolve().parent / 'schema'))
+    a = ap.parse_args()
+    s = load(a.schema_dir)
+    structs, todo = {}, []
+    out = ['/* generated by gen_tables.py from the K3663 emulator DSI schema; do not commit */',
+           '#ifndef DSI_TABLES_H', '#define DSI_TABLES_H', '#include "dsi_types.h"', '']
+    svc_rows = []
+    for si, (svc, (req, rep, mlist, names)) in enumerate(WANT.items()):
+        sv = s['services'][svc]
+        if mlist is None:   # find setNotification(int[]) in the schema's call table
+            mlist = next(int(k) for k, v in sv['calls'].items() if v.startswith('setNotification(int['))
+        replies = {v['name']: (int(k), v['types']) for k, v in sv['replies'].items()}
+        attrs = {v: int(k) for k, v in sv['attrs'].items()}
+        for call, macro in SETTERS.get(svc, {}).items():
+            out.append(f'#define {macro} {next(int(k) for k, v in sv["calls"].items() if v.startswith(call + "("))}')
+            out.append(f'#define {macro}_SVC {si}')
+        rows, attr_ids = [], []
+        for n in names:
+            if n not in replies:
+                out.append(f'/* {svc}.{n}: not in schema */')
+                continue
+            mid, types = replies[n]
+            for t in types:
+                b = base(t)
+                if b not in PRIM and b != 'String':
+                    todo.append(b)
+            rows.append(f'    {{{mid}, "{n}", {len(types)}, {{{", ".join(json.dumps(t) for t in types)}}}}},')
+            key = n[len('update'):].upper()
+            if key in attrs:
+                attr_ids.append(attrs[key])
+        out.append(f'static const ReplyDef R_{svc}[] = {{')
+        out += rows
+        out.append('};')
+        out.append(f'static const int A_{svc}[] = {{{", ".join(map(str, sorted(set(attr_ids))))}}};')
+        svc_rows.append(f'    {{"{svc}", "{req}", "{rep}", {mlist}, R_{svc}, {len(rows)}, A_{svc}, '
+                        f'{len(set(attr_ids))}}},')
+    while todo:
+        n = todo.pop()
+        if n in structs:
+            continue
+        fields = s['structs'][n]
+        structs[n] = fields
+        for _, t in fields:
+            b = base(t)
+            if b not in PRIM and b != 'String':
+                todo.append(b)
+    out.append('')
+    for n, fields in sorted(structs.items()):
+        out.append(f'static const FieldDef F_{n}[] = {{')
+        out += [f'    {{"{f}", "{t}"}},' for f, t in fields]
+        out.append('};')
+    out.append('static const StructDef STRUCTS[] = {')
+    out += [f'    {{"{n}", F_{n}, {len(f)}}},' for n, f in sorted(structs.items())]
+    out.append('};')
+    out.append(f'#define N_STRUCTS {len(structs)}')
+    out.append('static const ServiceDef SERVICES[] = {')
+    out += svc_rows
+    out.append('};')
+    out.append(f'#define N_SERVICES {len(svc_rows)}')
+    out.append('#endif')
+    print('\n'.join(out))
+
+
+if __name__ == '__main__':
+    main()

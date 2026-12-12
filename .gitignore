@@ -1,0 +1,5 @@
+# build outputs and car/emulator logs (may contain the VIN or positions): never commit
+build/
+out/
+# the DSI schema recovered from the firmware: keep it local
+schema/
